@@ -11,9 +11,9 @@ extern uint32_t SystemCoreClock;  // CMSIS, оновлює HAL_RCC_ClockConfig()
 #define configUSE_PORT_OPTIMISED_TASK_SELECTION 1
 #define configCPU_CLOCK_HZ                      (SystemCoreClock)
 #define configTICK_RATE_HZ                      ((TickType_t)1000)  // тік 1 мс
-#define configMAX_PRIORITIES                    5                   // 0 idle, 2 report і adc, 4 estop
+#define configMAX_PRIORITIES                    5                   // 0 idle, 2 report і adc, 3 rearm, 4 estop
 #define configMINIMAL_STACK_SIZE                ((uint16_t)128)     // у словах по 4 байти
-#define configTOTAL_HEAP_SIZE                   ((size_t)(8 * 1024))
+#define configTOTAL_HEAP_SIZE                   ((size_t)(10 * 1024))  // 5 задач по 1,5 КБ стеку
 #define configMAX_TASK_NAME_LEN                 16
 #define configUSE_16_BIT_TICKS                  0
 #define configIDLE_SHOULD_YIELD                 1

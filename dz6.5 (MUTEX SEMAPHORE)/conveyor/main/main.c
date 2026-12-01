@@ -1,6 +1,7 @@
 // ДЗ 6.5: конвеєр на двох ядрах. Спільні ресурси, ISR і аварійна зупинка.
 //
-//   part_isr  (ISR, кнопка GPIO 16) - датчик деталі: лічильник parts += 1;
+//   part_isr  (ISR, кнопка GPIO 16) - датчик деталі: parts += 1 і вимикає своє переривання;
+//   rearm  (ядро 0) - вмикає переривання датчика знову, коли кнопку стабільно відпустили;
 //   stop_isr  (ISR, кнопка BOOT)    - аварійна зупинка: будить задачу estop;
 //   report (Task 1, ядро 0) - раз на секунду: лічильник -> швидкість, деталі/хв -> буфер звіту;
 //   adc    (Task 2, ядро 1) - після кожного звіту Task 1: АЦП -> дописати в той самий буфер;
@@ -8,11 +9,12 @@
 //
 // Спільні дані і чим їх захищено:
 //   parts       - пише ISR, читають задачі         -> спінлок (mutex у ISR брати не можна);
+//   halted і переривання датчика - estop вимикає, rearm вмикає -> той самий спінлок;
 //   report_text - пишуть три задачі на двох ядрах   -> mutex з успадкуванням пріоритету;
-//   halted      - пише estop один раз, читають report і adc під тим самим mutex.
+//   halted      - пише estop один раз, report і adc читають його під mutex звіту.
 // Порядок «Task 1 пише, потім Task 2 дописує» задає бінарний семафор report_ready.
 //
-// Фільтр брязкоту, швидкість і текст звіту - у ../common, спільні з STM32-версією.
+// Швидкість і текст звіту - у ../common, спільні з STM32-версією.
 
 #include <inttypes.h>
 #include <stdbool.h>
@@ -31,7 +33,6 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 
-#include "press_filter.h"
 #include "rate.h"
 #include "report.h"
 
@@ -45,6 +46,11 @@
 #define STOP_PIN GPIO_NUM_0
 // Індикатор тривоги: світлодіод через резистор 220 Ом, катод на GND.
 #define LED_PIN  GPIO_NUM_4
+#define RELEASED 1  // рівень відпущеної кнопки: підтяжка до живлення
+
+// Debounce датчика: rearm вмикає переривання, коли кнопка відпущена 30 мс поспіль.
+#define RELEASE_POLL_MS   UINT32_C(10)
+#define RELEASE_STABLE_MS UINT32_C(30)
 
 // Потенціометр: крайні виводи на 3V3 і GND, повзунок на GPIO 1 = ADC1_CH0.
 #define POT_UNIT    ADC_UNIT_1
@@ -58,9 +64,11 @@
 
 #define PRIO_REPORT ((UBaseType_t)5)
 #define PRIO_ADC    ((UBaseType_t)5)
+#define PRIO_REARM  ((UBaseType_t)6)
 #define PRIO_ESTOP  ((UBaseType_t)10)
 // estop на ядрі 0, там само, де сервіс переривань GPIO (його встановлює app_main).
 // Тоді portYIELD_FROM_ISR перемикає саме те ядро, на якому estop чекає.
+#define CORE_REARM  ((BaseType_t)0)
 #define CORE_REPORT ((BaseType_t)0)
 #define CORE_ADC    ((BaseType_t)1)
 #define CORE_ESTOP  ((BaseType_t)0)
@@ -72,8 +80,9 @@ _Static_assert(MUTEX_TIMEOUT_MS < REPORT_PERIOD_MS, "a mutex timeout must fit in
 // ---------------------------------------------------------------------------
 // Спільні дані.
 // ---------------------------------------------------------------------------
-static portMUX_TYPE      parts_lock = portMUX_INITIALIZER_UNLOCKED;
-static volatile uint32_t parts;  // лише під parts_lock
+// Спінлок датчика: захищає parts, а також «halted і ввімкнення переривання датчика».
+static portMUX_TYPE      sensor_lock = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint32_t parts;  // лише під sensor_lock
 
 static SemaphoreHandle_t report_mutex;
 static StaticSemaphore_t report_mutex_buf;
@@ -90,26 +99,30 @@ static StaticSemaphore_t stop_signal_buf;
 // Час першого фронту BOOT. Пише ISR, читає estop після семафора.
 static volatile int64_t stop_time_us;
 
-static press_filter_t part_filter;  // чіпає тільки part_isr після gpio_init
+static TaskHandle_t rearm_handle;  // part_isr -> rearm: «деталь пораховано, переривання вимкнено»
 
 static adc_oneshot_unit_handle_t adc;  // тільки задача adc
 static adc_cali_handle_t         adc_cali;
 
 // ---------------------------------------------------------------------------
-// ISR. Лише час, рівень піна, лічильник і семафор. Лог і обчислення - у задачах.
+// ISR. Лише лічильник і сигнал задачі. Лог і обчислення - у задачах.
 // Без IRAM_ATTR: сервіс GPIO встановлено без ESP_INTR_FLAG_IRAM, тому на час запису
-// у flash переривання чекає, а press_filter_edge з flash безпечна.
+// у flash переривання чекає, а gpio_intr_disable з flash безпечна.
 // ---------------------------------------------------------------------------
+
+// Перший фронт натискання: деталь. Далі ISR вимикає себе, тому брязкіт і завади на
+// дроті датчика не викликають ISR, поки rearm не перевірить, що кнопку відпустили.
 static void part_isr(void *arg)
 {
   (void)arg;
-  uint32_t now_ms   = (uint32_t)(esp_timer_get_time() / 1000);
-  bool     released = gpio_get_level(PART_PIN) != 0;
-  if (press_filter_edge(&part_filter, released, now_ms)) {
-    portENTER_CRITICAL_ISR(&parts_lock);
-    parts = parts + 1;  // Read-Modify-Write, тому під спінлоком
-    portEXIT_CRITICAL_ISR(&parts_lock);
-  }
+  gpio_intr_disable(PART_PIN);
+  portENTER_CRITICAL_ISR(&sensor_lock);
+  parts = parts + 1;  // Read-Modify-Write, тому під спінлоком
+  portEXIT_CRITICAL_ISR(&sensor_lock);
+
+  BaseType_t woken = pdFALSE;
+  vTaskNotifyGiveFromISR(rearm_handle, &woken);
+  portYIELD_FROM_ISR(woken);
 }
 
 static void stop_isr(void *arg)
@@ -125,10 +138,36 @@ static void stop_isr(void *arg)
 
 static uint32_t read_parts(void)
 {
-  portENTER_CRITICAL(&parts_lock);
+  portENTER_CRITICAL(&sensor_lock);
   uint32_t n = parts;
-  portEXIT_CRITICAL(&parts_lock);
+  portEXIT_CRITICAL(&sensor_lock);
   return n;
+}
+
+// ---------------------------------------------------------------------------
+// rearm (ядро 0): debounce датчика. Опитує пін, поки кнопка не буде відпущена 30 мс
+// поспіль, і вмикає переривання знову. Брязкіт відпускання скидає відлік.
+// ---------------------------------------------------------------------------
+static void rearm_task(void *arg)
+{
+  (void)arg;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // без деталі задачі нічого робити
+
+    uint32_t stable_ms = 0;
+    while (stable_ms < RELEASE_STABLE_MS) {
+      vTaskDelay(pdMS_TO_TICKS(RELEASE_POLL_MS));
+      stable_ms = gpio_get_level(PART_PIN) == RELEASED ? stable_ms + RELEASE_POLL_MS : 0;
+    }
+
+    // Перевірка halted і ввімкнення - під тим самим спінлоком, під яким estop задає halted
+    // і вимикає переривання. Інакше rearm міг би ввімкнути датчик уже після зупинки.
+    portENTER_CRITICAL(&sensor_lock);
+    if (!halted) {
+      gpio_intr_enable(PART_PIN);
+    }
+    portEXIT_CRITICAL(&sensor_lock);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -174,17 +213,19 @@ static void report_task(void *arg)
 // ---------------------------------------------------------------------------
 // Task 2 (ядро 1): АЦП -> кінець рядка звіту -> вивід.
 // ---------------------------------------------------------------------------
-static int32_t read_pot_mv(void)
+// Помилка АЦП повертає false, і звіт показує «pot ERR». Перезавантаження через
+// ESP_ERROR_CHECK обнулило б лічильник деталей і зняло б стан HALTED.
+static bool read_pot_mv(int *mv)
 {
   int sum = 0;
   for (int i = 0; i < POT_SAMPLES; i++) {
     int raw = 0;
-    ESP_ERROR_CHECK(adc_oneshot_read(adc, POT_CHANNEL, &raw));
+    if (adc_oneshot_read(adc, POT_CHANNEL, &raw) != ESP_OK) {
+      return false;
+    }
     sum += raw;
   }
-  int mv = 0;
-  ESP_ERROR_CHECK(adc_cali_raw_to_voltage(adc_cali, sum / POT_SAMPLES, &mv));
-  return mv;
+  return adc_cali_raw_to_voltage(adc_cali, sum / POT_SAMPLES, mv) == ESP_OK;
 }
 
 static void adc_task(void *arg)
@@ -195,7 +236,12 @@ static void adc_task(void *arg)
 
     // АЦП і форматування - до mutex. 16 вимірів довші за копіювання рядка.
     char tail[TAIL_SIZE];
-    report_pot(tail, sizeof tail, read_pot_mv());
+    int  mv = 0;
+    if (read_pot_mv(&mv)) {
+      report_pot(tail, sizeof tail, mv);
+    } else {
+      report_pot_error(tail, sizeof tail);
+    }
 
     if (xSemaphoreTake(report_mutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) != pdTRUE) {
       ESP_LOGW("adc", "mutex timeout, ADC value skipped");
@@ -234,9 +280,11 @@ static void estop_task(void *arg)
 
   // Зупинка не залежить від mutex: світлодіод, переривання і прапорець - першими.
   gpio_set_level(LED_PIN, 1);
+  portENTER_CRITICAL(&sensor_lock);
+  halted = true;  // rearm більше не ввімкне датчик; report і adc зупиняться самі
   gpio_intr_disable(PART_PIN);  // датчик більше не лічить деталі
+  portEXIT_CRITICAL(&sensor_lock);
   gpio_intr_disable(STOP_PIN);
-  halted = true;  // report і adc зупиняться на своїй наступній критичній секції
 
   // Якщо mutex тримає report або adc, FreeRTOS піднімає її пріоритет до 10, поки
   // вона не віддасть mutex (успадкування пріоритету).
@@ -270,14 +318,12 @@ static void gpio_init(void)
     .mode         = GPIO_MODE_INPUT,
     .pull_up_en   = GPIO_PULLUP_ENABLE,
     .pull_down_en = GPIO_PULLDOWN_DISABLE,
-    .intr_type    = GPIO_INTR_ANYEDGE,  // фільтр брязкоту дивиться на обидва фронти
+    .intr_type    = GPIO_INTR_NEGEDGE,  // натискання = перехід 1 -> 0
   };
   ESP_ERROR_CHECK(gpio_config(&part));
-  press_filter_init(&part_filter, gpio_get_level(PART_PIN) != 0);
 
   gpio_config_t stop = part;
   stop.pin_bit_mask  = 1ULL << STOP_PIN;
-  stop.intr_type     = GPIO_INTR_NEGEDGE;  // натискання BOOT = перехід 1 -> 0
   ESP_ERROR_CHECK(gpio_config(&stop));
 
   gpio_config_t led = {
@@ -308,12 +354,14 @@ static void adc_init(void)
   ESP_ERROR_CHECK(adc_cali_create_scheme_curve_fitting(&cali_cfg, &adc_cali));
 }
 
-static void start(TaskFunction_t fn, const char *name, UBaseType_t prio, BaseType_t core)
+static TaskHandle_t start(TaskFunction_t fn, const char *name, UBaseType_t prio, BaseType_t core)
 {
-  if (xTaskCreatePinnedToCore(fn, name, STACK_BYTES, NULL, prio, NULL, core) != pdPASS) {
+  TaskHandle_t handle = NULL;
+  if (xTaskCreatePinnedToCore(fn, name, STACK_BYTES, NULL, prio, &handle, core) != pdPASS) {
     ESP_LOGE("conveyor", "no memory for task %s", name);
     abort();
   }
+  return handle;
 }
 
 void app_main(void)
@@ -327,6 +375,7 @@ void app_main(void)
   stop_signal  = xSemaphoreCreateBinaryStatic(&stop_signal_buf);
 
   start(estop_task, "estop", PRIO_ESTOP, CORE_ESTOP);
+  rearm_handle = start(rearm_task, "rearm", PRIO_REARM, CORE_REARM);
   start(adc_task, "adc", PRIO_ADC, CORE_ADC);
   start(report_task, "report", PRIO_REPORT, CORE_REPORT);
 

@@ -5,7 +5,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "press_filter.h"
 #include "rate.h"
 #include "report.h"
 
@@ -21,33 +20,6 @@ static void check(bool ok, const char *text, int line)
     failures++;
     printf("  FAIL line %d: %s\n", line, text);
   }
-}
-
-// ---------------------------------------------------------------------------
-// Фільтр брязкоту датчика деталей
-// ---------------------------------------------------------------------------
-static void test_part_clean(void)
-{
-  press_filter_t f;
-  press_filter_init(&f, true);
-  CHECK(press_filter_edge(&f, false, 1000) == true);   // деталь
-  CHECK(press_filter_edge(&f, true, 1200) == false);   // кнопку відпустили
-  CHECK(press_filter_edge(&f, false, 1500) == true);   // друга деталь
-}
-
-static void test_part_bounce(void)
-{
-  // 5 фронтів брязкоту за 3 мс при натисканні і 2 при відпусканні: одна деталь.
-  press_filter_t f;
-  press_filter_init(&f, true);
-  CHECK(press_filter_edge(&f, false, 1000) == true);
-  CHECK(press_filter_edge(&f, true, 1001) == false);
-  CHECK(press_filter_edge(&f, false, 1002) == false);
-  CHECK(press_filter_edge(&f, true, 1003) == false);
-  CHECK(press_filter_edge(&f, false, 1003) == false);
-  CHECK(press_filter_edge(&f, false, 1200) == false);  // відпускання, але брязкіт: ISR прочитав 0
-  CHECK(press_filter_edge(&f, true, 1201) == false);
-  CHECK(press_filter_edge(&f, false, 1500) == true);   // наступна деталь
 }
 
 // ---------------------------------------------------------------------------
@@ -110,6 +82,17 @@ static void test_report_text(void)
   CHECK(strcmp(report, "parts 20, rate 114.5/min; pot 3134 mV") == 0);
 }
 
+static void test_report_pot_error(void)
+{
+  // АЦП повернув помилку: звіт іде далі з позначкою замість напруги.
+  char report[REPORT_SIZE] = "parts 20, rate 114.5/min";
+  char tail[TAIL_SIZE];
+  report_pot_error(tail, sizeof tail);
+  CHECK(strcmp(tail, "; pot ERR") == 0);
+  CHECK(report_append(report, sizeof report, tail) == true);
+  CHECK(strcmp(report, "parts 20, rate 114.5/min; pot ERR") == 0);
+}
+
 static void test_report_full(void)
 {
   // Хвіст не вміщується: звіт лишається без змін, а не обрізаним.
@@ -131,12 +114,11 @@ int main(void)
     const char *name;
     void (*fn)(void);
   } tests[] = {
-    {"part: clean press", test_part_clean},
-    {"part: bounce", test_part_bounce},
     {"rate: first seconds", test_rate_first_seconds},
     {"rate: 10 s window", test_rate_window},
     {"rate: counter wraparound", test_rate_wraparound},
     {"report: text", test_report_text},
+    {"report: pot error", test_report_pot_error},
     {"report: buffer full", test_report_full},
   };
 

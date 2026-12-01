@@ -15,6 +15,11 @@ void report_pot(char *out, size_t size, int32_t mv)
   snprintf(out, size, "; pot %" PRId32 " mV", mv);
 }
 
+void report_pot_error(char *out, size_t size)
+{
+  snprintf(out, size, "; pot ERR");
+}
+
 bool report_append(char *report, size_t size, const char *tail)
 {
   size_t len = strlen(report);

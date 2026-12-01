@@ -6,5 +6,5 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 ${CC:-cc} -std=c11 -Wall -Wextra -Wpedantic -Werror -I"$here/.." \
-  "$here/test_conveyor.c" "$here/../press_filter.c" "$here/../rate.c" "$here/../report.c" -o "$out/test_conveyor"
+  "$here/test_conveyor.c" "$here/../rate.c" "$here/../report.c" -o "$out/test_conveyor"
 "$out/test_conveyor"

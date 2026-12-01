@@ -1,6 +1,7 @@
 // ДЗ 6.5 на STM32F411 (Black Pill): конвеєр, спільні ресурси, ISR і аварійна зупинка.
 //
-//   part_isr (EXTI15_10, кнопка PB12) - датчик деталі: лічильник parts += 1;
+//   part_isr (EXTI15_10, кнопка PB12) - датчик деталі: parts += 1 і вимикає своє переривання;
+//   rearm  (задача) - вмикає переривання датчика знову, коли кнопку стабільно відпустили;
 //   stop_isr (EXTI0, кнопка KEY PA0)  - аварійна зупинка: будить задачу estop;
 //   report (Task 1) - раз на секунду: лічильник -> швидкість, деталі/хв -> буфер звіту;
 //   adc    (Task 2) - після кожного звіту Task 1: АЦП (PA1) -> дописати в той самий буфер;
@@ -10,7 +11,7 @@
 //   - спінлок замінює taskENTER_CRITICAL: він маскує переривання до configMAX_SYSCALL;
 //   - задачі не прив'язані до ядер, report і adc працюють по черзі на одному ядрі.
 // Лог іде в USART1 (PA9). UART має свій mutex. Задача ніколи не тримає два mutex одночасно.
-// Фільтр брязкоту, швидкість і текст звіту - у ../common, спільні з ESP32-версією.
+// Швидкість і текст звіту - у ../common, спільні з ESP32-версією.
 
 #include <inttypes.h>
 #include <stdbool.h>
@@ -25,7 +26,6 @@
 #include "semphr.h"
 #include "task.h"
 
-#include "press_filter.h"
 #include "rate.h"
 #include "report.h"
 
@@ -41,12 +41,17 @@
 
 #define IRQ_PRIO 6  // не вище за configLIBRARY_MAX_SYSCALL (5)
 
+// Debounce датчика: rearm вмикає переривання, коли кнопка відпущена 30 мс поспіль.
+#define RELEASE_POLL_MS   UINT32_C(10)
+#define RELEASE_STABLE_MS UINT32_C(30)
+
 #define REPORT_PERIOD_MS UINT32_C(1000)
 #define READY_TIMEOUT_MS UINT32_C(1500)  // adc: звіт Task 1 не прийшов
 #define MUTEX_TIMEOUT_MS UINT32_C(100)
 
 #define PRIO_REPORT ((UBaseType_t)2)
 #define PRIO_ADC    ((UBaseType_t)2)
+#define PRIO_REARM  ((UBaseType_t)3)
 #define PRIO_ESTOP  ((UBaseType_t)4)
 #define STACK_WORDS 384  // у словах: 1,5 КБ
 
@@ -63,7 +68,7 @@ _Static_assert(READY_TIMEOUT_MS > REPORT_PERIOD_MS,
 _Static_assert(MUTEX_TIMEOUT_MS < REPORT_PERIOD_MS,
               "a mutex timeout must fit into one report period");
 _Static_assert(PRIO_ESTOP < configMAX_PRIORITIES, "priority out of range");
-_Static_assert(PRIO_ESTOP > PRIO_REPORT && PRIO_ESTOP > PRIO_ADC,
+_Static_assert(PRIO_ESTOP > PRIO_REPORT && PRIO_ESTOP > PRIO_ADC && PRIO_ESTOP > PRIO_REARM,
               "estop must outrank the conveyor tasks");
 _Static_assert(IRQ_PRIO >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY,
               "ISR that calls FromISR API must not outrank configMAX_SYSCALL_INTERRUPT_PRIORITY");
@@ -71,6 +76,8 @@ _Static_assert(IRQ_PRIO >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY,
 // ---------------------------------------------------------------------------
 // Спільні дані.
 // ---------------------------------------------------------------------------
+// Критична секція taskENTER_CRITICAL захищає parts, а також «halted і ввімкнення
+// переривання датчика».
 static volatile uint32_t parts;  // лише в критичній секції
 
 static SemaphoreHandle_t report_mutex;
@@ -125,19 +132,23 @@ static uint32_t cycles_to_us(uint32_t cycles)
 }
 
 // ---------------------------------------------------------------------------
-// ISR. Лише час, рівень піна, лічильник і семафор. Лог і обчислення - у задачах.
+// ISR. Лише лічильник і сигнал задачі. Лог і обчислення - у задачах.
 // ---------------------------------------------------------------------------
-static press_filter_t part_filter;  // чіпає тільки part_isr після gpio_init
+static TaskHandle_t rearm_handle;  // part_isr -> rearm: «деталь пораховано, переривання вимкнено»
 
+// Перший фронт натискання: деталь. Далі ISR вимикає себе, тому брязкіт і завади на
+// дроті датчика не викликають ISR, поки rearm не перевірить, що кнопку відпустили.
+// На векторі EXTI15_10 інших пінів немає, тому вимикати можна весь вектор у NVIC.
 static void part_isr(void)
 {
-  uint32_t now_ms   = xTaskGetTickCountFromISR() * portTICK_PERIOD_MS;
-  bool     released = HAL_GPIO_ReadPin(PART_PORT, PART_PIN) == GPIO_PIN_SET;
-  if (press_filter_edge(&part_filter, released, now_ms)) {
-    UBaseType_t saved = taskENTER_CRITICAL_FROM_ISR();
-    parts = parts + 1;  // Read-Modify-Write, тому в критичній секції
-    taskEXIT_CRITICAL_FROM_ISR(saved);
-  }
+  HAL_NVIC_DisableIRQ(EXTI15_10_IRQn);
+  UBaseType_t saved = taskENTER_CRITICAL_FROM_ISR();
+  parts = parts + 1;  // Read-Modify-Write, тому в критичній секції
+  taskEXIT_CRITICAL_FROM_ISR(saved);
+
+  BaseType_t woken = pdFALSE;
+  vTaskNotifyGiveFromISR(rearm_handle, &woken);
+  portYIELD_FROM_ISR(woken);
 }
 
 static void stop_isr(void)
@@ -153,7 +164,6 @@ static void stop_isr(void)
 
 void EXTI15_10_IRQHandler(void)
 {
-  // Скинути до читання піна: новий фронт викличе ISR знову.
   __HAL_GPIO_EXTI_CLEAR_IT(PART_PIN);
   part_isr();
 }
@@ -170,6 +180,37 @@ static uint32_t read_parts(void)
   uint32_t n = parts;
   taskEXIT_CRITICAL();
   return n;
+}
+
+// ---------------------------------------------------------------------------
+// rearm: debounce датчика. Опитує пін, поки кнопка не буде відпущена 30 мс поспіль,
+// і вмикає переривання знову. Брязкіт відпускання скидає відлік.
+// ---------------------------------------------------------------------------
+static void rearm_task(void *arg)
+{
+  (void)arg;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // без деталі задачі нічого робити
+
+    uint32_t stable_ms = 0;
+    while (stable_ms < RELEASE_STABLE_MS) {
+      vTaskDelay(pdMS_TO_TICKS(RELEASE_POLL_MS));
+      bool released = HAL_GPIO_ReadPin(PART_PORT, PART_PIN) == GPIO_PIN_SET;
+      stable_ms     = released ? stable_ms + RELEASE_POLL_MS : 0;
+    }
+
+    // Перевірка halted і ввімкнення - в одній критичній секції з тим місцем, де estop
+    // задає halted і вимикає переривання. Інакше rearm міг би ввімкнути датчик після зупинки.
+    taskENTER_CRITICAL();
+    if (!halted) {
+      // Поки вектор був вимкнений у NVIC, EXTI запам'ятав фронти брязкоту: біт у EXTI->PR
+      // і очікування в NVIC. Без скидання ISR спрацював би одразу і порахував би зайву деталь.
+      __HAL_GPIO_EXTI_CLEAR_IT(PART_PIN);
+      HAL_NVIC_ClearPendingIRQ(EXTI15_10_IRQn);
+      HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
+    }
+    taskEXIT_CRITICAL();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -240,17 +281,19 @@ static bool adc_average(uint32_t channel, int samples, uint32_t *out)
 }
 
 // Напруга на повзунку в мВ. VDDA береться з VREFINT і калібрування VREFINT_CAL:
-// живлення від USB рідко дає рівно 3,3 В. Помилка АЦП: -1.
-static int32_t read_pot_mv(void)
+// живлення від USB рідко дає рівно 3,3 В. Помилка АЦП повертає false, і звіт
+// показує «pot ERR».
+static bool read_pot_mv(int32_t *mv)
 {
   uint32_t vref = 0;
   uint32_t raw  = 0;
   if (!adc_average(ADC_CHANNEL_VREFINT, REF_SAMPLES, &vref) ||
       !adc_average(POT_CHANNEL, POT_SAMPLES, &raw) || vref == 0) {
-    return -1;
+    return false;
   }
   uint32_t vdda_mv = VREFINT_CAL_VREF * *VREFINT_CAL_ADDR / vref;
-  return (int32_t)(raw * vdda_mv / 4095);
+  *mv              = (int32_t)(raw * vdda_mv / 4095);
+  return true;
 }
 
 static void adc_task(void *arg)
@@ -260,8 +303,13 @@ static void adc_task(void *arg)
     bool fresh = xSemaphoreTake(report_ready, pdMS_TO_TICKS(READY_TIMEOUT_MS)) == pdTRUE;
 
     // АЦП і форматування - до mutex. 20 вимірів довші за копіювання рядка.
-    char tail[TAIL_SIZE];
-    report_pot(tail, sizeof tail, read_pot_mv());
+    char    tail[TAIL_SIZE];
+    int32_t mv = 0;
+    if (read_pot_mv(&mv)) {
+      report_pot(tail, sizeof tail, mv);
+    } else {
+      report_pot_error(tail, sizeof tail);
+    }
 
     if (xSemaphoreTake(report_mutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) != pdTRUE) {
       log_line('W', "adc", "mutex timeout, ADC value skipped");
@@ -307,9 +355,11 @@ static void estop_task(void *arg)
 
   // Зупинка не залежить від mutex: світлодіод, переривання і прапорець - першими.
   led_set(true);
+  taskENTER_CRITICAL();
+  halted = true;  // rearm більше не ввімкне датчик; report і adc зупиняться самі
   HAL_NVIC_DisableIRQ(EXTI15_10_IRQn);  // датчик більше не лічить деталі
+  taskEXIT_CRITICAL();
   HAL_NVIC_DisableIRQ(EXTI0_IRQn);
-  halted = true;  // report і adc зупиняться на своїй наступній критичній секції
 
   // Якщо mutex тримає report або adc, FreeRTOS піднімає її пріоритет до 4, поки
   // вона не віддасть mutex (успадкування пріоритету).
@@ -335,11 +385,13 @@ static void estop_task(void *arg)
 // ---------------------------------------------------------------------------
 // Старт: тактування -> GPIO, UART, АЦП -> mutex і семафори -> задачі -> переривання.
 // ---------------------------------------------------------------------------
-static void start(TaskFunction_t fn, const char *name, UBaseType_t prio)
+static TaskHandle_t start(TaskFunction_t fn, const char *name, UBaseType_t prio)
 {
-  if (xTaskCreate(fn, name, STACK_WORDS, NULL, prio, NULL) != pdPASS) {
+  TaskHandle_t handle = NULL;
+  if (xTaskCreate(fn, name, STACK_WORDS, NULL, prio, &handle) != pdPASS) {
     Error_Handler();
   }
+  return handle;
 }
 
 static void SystemClock_Config(void);
@@ -376,6 +428,7 @@ int main(void)
   HAL_UART_Transmit(&huart1, (uint8_t *)banner, sizeof banner - 1, HAL_MAX_DELAY);
 
   start(estop_task, "estop", PRIO_ESTOP);
+  rearm_handle = start(rearm_task, "rearm", PRIO_REARM);
   start(adc_task, "adc", PRIO_ADC);
   start(report_task, "report", PRIO_REPORT);
 
@@ -440,10 +493,9 @@ static void gpio_init(void)
   // EXTI налаштовується тут, але NVIC вмикає irq_init() після створення семафорів.
   GPIO_InitTypeDef part = {0};
   part.Pin  = PART_PIN;
-  part.Mode = GPIO_MODE_IT_RISING_FALLING;  // фільтр брязкоту дивиться на обидва фронти
+  part.Mode = GPIO_MODE_IT_FALLING;  // натискання = перехід 1 -> 0
   part.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(PART_PORT, &part);
-  press_filter_init(&part_filter, HAL_GPIO_ReadPin(PART_PORT, PART_PIN) == GPIO_PIN_SET);
 
   GPIO_InitTypeDef stop = {0};
   stop.Pin  = STOP_PIN;

@@ -13,7 +13,6 @@ enum {
   SILENCE_PERIODS = 3,      // стільки періодів без даних = датчик зник
   STATS_PERIOD_MS = 10000,
   QUEUE_LENGTH    = 8,
-  BUTTON_QUIET_MS = 30,     // тиша на піні перед натисканням
 };
 
 _Static_assert(SEND_TIMEOUT_MS < POT_PERIOD_MS, "send timeout must fit in a period");

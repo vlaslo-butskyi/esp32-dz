@@ -2,12 +2,13 @@
 //
 //   temp   (задача) - вбудований датчик температури (ADC1, канал 18), кожні 1000 мс;
 //   pot    (задача) - потенціометр на PA1 (ADC1, канал 1), середнє з 16 вимірювань, кожні 250 мс;
-//   button (ISR)    - кнопка KEY (PA0) через EXTI0, подія на кожне натискання;
+//   button (ISR)    - кнопка KEY (PA0) через EXTI0, подія на кожне натискання, потім ISR вимикає себе;
+//   rearm  (задача) - вмикає переривання кнопки знову, коли її стабільно відпустили;
 //   consumer        - єдиний читач черги і єдиний власник статистики.
 //
 // Дані між задачами йдуть тільки через чергу. Два м'ютекси захищають периферію, а не дані:
 // ADC1 спільний для temp і pot, USART1 - для всіх, хто пише в лог.
-// Облік повідомлень, фільтр натискань і рядки логу - у ../common, спільні з ESP32-версією.
+// Облік повідомлень і рядки логу - у ../common, спільні з ESP32-версією.
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -23,7 +24,6 @@
 #include "task.h"
 
 #include "consumer.h"
-#include "press_filter.h"
 #include "sensor_msg.h"
 
 enum {
@@ -32,8 +32,12 @@ enum {
   BUTTON_IRQ_PRIO = 6,  // не вище за configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY (5)
   // Експеримент «повільний consumer»: 0 - звичайна робота, 500 - черга переповниться.
   CONSUMER_DELAY_MS = 0,
+  // Debounce кнопки: rearm вмикає переривання, коли кнопка відпущена 30 мс поспіль.
+  RELEASE_POLL_MS   = 10,
+  RELEASE_STABLE_MS = 30,
   PRIO_PRODUCER = 2,
   PRIO_CONSUMER = 3,
+  PRIO_REARM    = 4,
   STACK_WORDS   = 256,  // 1 КБ
   LOG_BAUD      = 115200,
 };
@@ -214,16 +218,15 @@ static void producer_task(void *arg)
 // Пише тільки ISR, читає тільки consumer. Запис і читання 32 біт на Cortex-M4 атомарні.
 static volatile uint32_t button_dropped;
 
-static press_filter_t button_filter;  // чіпає тільки ISR після button_init
-static uint32_t       button_seq;
+static uint32_t     button_seq;    // чіпає тільки ISR
+static TaskHandle_t rearm_handle;  // button_isr -> rearm: «натискання є, переривання вимкнено»
 
+// Перший спад натискання: подія. Далі ISR вимикає вектор EXTI0 у NVIC, тому брязкіт і завади
+// не викликають ISR, поки rearm не перевірить, що кнопку відпустили. На EXTI0 інших пінів немає.
 static void button_isr(void)
 {
+  HAL_NVIC_DisableIRQ(EXTI0_IRQn);
   uint32_t now = xTaskGetTickCountFromISR() * portTICK_PERIOD_MS;
-  bool released = HAL_GPIO_ReadPin(BUTTON_PORT, BUTTON_PIN) == GPIO_PIN_SET;
-  if (!press_filter_edge(&button_filter, released, now)) {
-    return;
-  }
 
   sensor_msg_t msg = {
     .source  = SOURCE_BUTTON,
@@ -237,25 +240,48 @@ static void button_isr(void)
   if (xQueueSendFromISR(queue, &msg, &woken) != pdPASS) {
     button_dropped = button_dropped + 1;
   }
+  vTaskNotifyGiveFromISR(rearm_handle, &woken);
   // Якщо ISR розбудив задачу з вищим пріоритетом, перемкнутися одразу після виходу з ISR.
   portYIELD_FROM_ISR(woken);
 }
 
 void EXTI0_IRQHandler(void)
 {
-  __HAL_GPIO_EXTI_CLEAR_IT(BUTTON_PIN);  // скинути до читання піна: новий фронт викличе ISR знову
+  __HAL_GPIO_EXTI_CLEAR_IT(BUTTON_PIN);
   button_isr();
+}
+
+// rearm: debounce кнопки. Опитує пін, поки кнопка не буде відпущена 30 мс поспіль, і вмикає
+// переривання знову. Брязкіт відпускання скидає відлік.
+static void rearm_task(void *arg)
+{
+  (void)arg;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // без натискання задачі нічого робити
+
+    uint32_t stable_ms = 0;
+    while (stable_ms < RELEASE_STABLE_MS) {
+      vTaskDelay(pdMS_TO_TICKS(RELEASE_POLL_MS));
+      bool released = HAL_GPIO_ReadPin(BUTTON_PORT, BUTTON_PIN) == GPIO_PIN_SET;
+      stable_ms     = released ? stable_ms + RELEASE_POLL_MS : 0;
+    }
+
+    // Поки вектор був вимкнений у NVIC, EXTI запам'ятав фронти брязкоту: біт у EXTI->PR і
+    // очікування в NVIC (перевірено на платі в ДЗ 6.5). Без скидання ISR спрацював би одразу.
+    __HAL_GPIO_EXTI_CLEAR_IT(BUTTON_PIN);
+    HAL_NVIC_ClearPendingIRQ(EXTI0_IRQn);
+    HAL_NVIC_EnableIRQ(EXTI0_IRQn);
+  }
 }
 
 static void button_init(void)
 {
   GPIO_InitTypeDef gpio = {
     .Pin  = BUTTON_PIN,
-    .Mode = GPIO_MODE_IT_RISING_FALLING,
+    .Mode = GPIO_MODE_IT_FALLING,  // натискання = перехід 1 -> 0
     .Pull = GPIO_PULLUP,
   };
   HAL_GPIO_Init(BUTTON_PORT, &gpio);
-  press_filter_init(&button_filter, HAL_GPIO_ReadPin(BUTTON_PORT, BUTTON_PIN) == GPIO_PIN_SET);
 
   HAL_NVIC_SetPriority(EXTI0_IRQn, BUTTON_IRQ_PRIO, 0);
   HAL_NVIC_EnableIRQ(EXTI0_IRQn);
@@ -291,13 +317,15 @@ static void consumer_task(void *arg)
 }
 
 // ---------------------------------------------------------------------------
-// Старт: черга -> периферія -> consumer -> продюсери -> переривання -> планувальник.
+// Старт: черга -> периферія -> consumer -> продюсери -> rearm -> переривання -> планувальник.
 // ---------------------------------------------------------------------------
-static void start(TaskFunction_t fn, const char *name, void *arg, UBaseType_t prio)
+static TaskHandle_t start(TaskFunction_t fn, const char *name, void *arg, UBaseType_t prio)
 {
-  if (xTaskCreate(fn, name, STACK_WORDS, arg, prio, NULL) != pdPASS) {
+  TaskHandle_t handle = NULL;
+  if (xTaskCreate(fn, name, STACK_WORDS, arg, prio, &handle) != pdPASS) {
     Error_Handler();
   }
+  return handle;
 }
 
 static void SystemClock_Config(void);
@@ -330,6 +358,8 @@ int main(void)
   for (size_t i = 0; i < sizeof PRODUCERS / sizeof PRODUCERS[0]; ++i) {
     start(producer_task, SOURCES[PRODUCERS[i].source].name, (void *)&PRODUCERS[i], PRIO_PRODUCER);
   }
+
+  rearm_handle = start(rearm_task, "rearm", NULL, PRIO_REARM);
 
   // xTaskCreate маскує переривання до старту планувальника, тому EXTI0 не спрацює раніше.
   button_init();

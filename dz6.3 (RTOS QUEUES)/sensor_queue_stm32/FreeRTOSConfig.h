@@ -1,5 +1,5 @@
 // Налаштування FreeRTOS для ДЗ 6.3 на STM32F411 (Black Pill).
-// Відмінності від ДЗ 6.2: без vTaskSuspend і vTaskDelete; м'ютекси для UART і ADC1.
+// Відмінності від ДЗ 6.2: без vTaskDelete; м'ютекси для UART і ADC1; INCLUDE_vTaskSuspend для rearm.
 #ifndef DZ63_FREERTOS_CONFIG_H
 #define DZ63_FREERTOS_CONFIG_H
 
@@ -11,7 +11,7 @@ extern uint32_t SystemCoreClock;  // CMSIS, оновлює HAL_RCC_ClockConfig()
 #define configUSE_PORT_OPTIMISED_TASK_SELECTION 1
 #define configCPU_CLOCK_HZ                      (SystemCoreClock)
 #define configTICK_RATE_HZ                      ((TickType_t)1000)  // тік 1 мс
-#define configMAX_PRIORITIES                    5                   // 0 idle, 2 продюсери, 3 consumer
+#define configMAX_PRIORITIES                    5                   // 0 idle, 2 продюсери, 3 consumer, 4 rearm
 #define configMINIMAL_STACK_SIZE                ((uint16_t)128)     // у словах по 4 байти
 #define configTOTAL_HEAP_SIZE                   ((size_t)(8 * 1024))
 #define configMAX_TASK_NAME_LEN                 16
@@ -33,6 +33,7 @@ extern uint32_t SystemCoreClock;  // CMSIS, оновлює HAL_RCC_ClockConfig()
 
 #define INCLUDE_vTaskDelayUntil                 1
 #define INCLUDE_vTaskDelay                      1
+#define INCLUDE_vTaskSuspend                    1  // portMAX_DELAY = чекати без кінця (rearm)
 #define INCLUDE_xTaskGetSchedulerState          1  // потрібна SysTick_Handler у main.cpp
 
 // Пріоритети переривань Cortex-M: у STM32F4 4 біти, 0 - найвищий.

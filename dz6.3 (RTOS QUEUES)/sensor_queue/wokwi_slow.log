@@ -13,15 +13,15 @@ I (13) cpu_start: Pro cpu start user code
 I (14) cpu_start: cpu freq: 160000000 Hz
 I (14) app_init: Application information:
 I (17) app_init: Project name:     dz-espidf
-I (21) app_init: App version:      8d691a6-dirty
-I (25) app_init: Compile time:     Nov 25 2026 00:49:11
-I (30) app_init: ELF file SHA256:  fef65603b...
+I (21) app_init: App version:      fd037a3-dirty
+I (25) app_init: Compile time:     Dec  1 2026 12:22:17
+I (30) app_init: ELF file SHA256:  47f42902a...
 I (34) app_init: ESP-IDF:          6.1.0
 I (38) efuse_init: Min chip rev:     v0.0
 I (42) efuse_init: Max chip rev:     v0.99 
 I (46) efuse_init: Chip rev:         v0.0
 I (50) heap_init: Initializing. RAM available for dynamic allocation:
-I (56) heap_init: At 3FC942A0 len 00055470 (341 KiB): RAM
+I (56) heap_init: At 3FC94290 len 00055480 (341 KiB): RAM
 I (61) heap_init: At 3FCE9710 len 00005724 (21 KiB): RAM
 I (66) heap_init: At 3FCF0000 len 00008000 (32 KiB): DRAM
 I (71) heap_init: At 600FE000 len 00001FE8 (7 KiB): RTCRAM

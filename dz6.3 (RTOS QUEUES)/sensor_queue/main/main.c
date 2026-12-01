@@ -2,11 +2,12 @@
 //
 //   temp   (задача, ядро 0) - вбудований датчик температури, кожні 1000 мс;
 //   pot    (задача, ядро 0) - потенціометр на GPIO1, середнє з 16 вимірювань, кожні 250 мс;
-//   button (ISR)            - кнопка BOOT (GPIO0), подія на кожне натискання;
+//   button (ISR)            - кнопка BOOT (GPIO0), подія на кожне натискання, потім ISR вимикає себе;
+//   rearm  (задача, ядро 0) - вмикає переривання кнопки знову, коли її стабільно відпустили;
 //   consumer (задача, ядро 1) - єдиний читач черги і єдиний власник статистики.
 //
 // Дані між задачами йдуть тільки через чергу: кожне джерело кладе в неї КОПІЮ повідомлення.
-// Облік повідомлень, фільтр натискань і рядки логу - у ../common, спільні з STM32-версією.
+// Облік повідомлень і рядки логу - у ../common, спільні з STM32-версією.
 
 #include <inttypes.h>
 #include <math.h>
@@ -26,7 +27,6 @@
 #include "freertos/task.h"
 
 #include "consumer.h"
-#include "press_filter.h"
 #include "sensor_msg.h"
 
 static const char *TAG = "queue";
@@ -36,15 +36,21 @@ static const adc_unit_t    POT_UNIT    = ADC_UNIT_1;
 static const adc_channel_t POT_CHANNEL = ADC_CHANNEL_0;
 static const adc_atten_t   POT_ATTEN   = ADC_ATTEN_DB_12;  // діапазон до ~3,1 В
 static const gpio_num_t    BUTTON_PIN  = GPIO_NUM_0;       // BOOT, натиснута = 0
+static const int           RELEASED    = 1;                // підтяжка до живлення
 
 enum {
   POT_SAMPLES = 16,
   // Експеримент «повільний consumer»: 0 - звичайна робота, 500 - черга переповниться.
   CONSUMER_DELAY_MS = 0,
+  // Debounce кнопки: rearm вмикає переривання, коли кнопка відпущена 30 мс поспіль.
+  RELEASE_POLL_MS   = 10,
+  RELEASE_STABLE_MS = 30,
   PRIO_PRODUCER = 2,
   PRIO_CONSUMER = 3,
+  PRIO_REARM    = 4,
   CORE_PRODUCER = 0,
   CORE_CONSUMER = 1,
+  CORE_REARM    = 0,  // там само, де сервіс переривань GPIO (його встановлює app_main)
   STACK         = 3072,
 };
 
@@ -169,19 +175,18 @@ static void producer_task(void *arg)
 // Пише тільки ISR, читає тільки consumer. Запис і читання 32 біт на ESP32-S3 атомарні.
 static volatile uint32_t button_dropped;
 
-static press_filter_t button_filter;  // чіпає тільки ISR після button_init
-static uint32_t       button_seq;
+static uint32_t     button_seq;    // чіпає тільки ISR
+static TaskHandle_t rearm_handle;  // button_isr -> rearm: «натискання є, переривання вимкнено»
 
+// Перший спад натискання: подія. Далі ISR вимикає себе, тому брязкіт і завади не викликають
+// ISR, поки rearm не перевірить, що кнопку відпустили. ISR виконується рівно раз на натискання.
 // Без IRAM_ATTR: сервіс GPIO встановлено без ESP_INTR_FLAG_IRAM, тому на час запису у flash
-// переривання чекає, а gpio_get_level і press_filter_edge з flash безпечні.
+// переривання чекає, а gpio_intr_disable з flash безпечна.
 static void button_isr(void *arg)
 {
   (void)arg;
+  gpio_intr_disable(BUTTON_PIN);
   uint32_t now = pdTICKS_TO_MS(xTaskGetTickCountFromISR());
-  bool released = gpio_get_level(BUTTON_PIN) != 0;
-  if (!press_filter_edge(&button_filter, released, now)) {
-    return;
-  }
 
   sensor_msg_t msg = {
     .source  = SOURCE_BUTTON,
@@ -196,6 +201,7 @@ static void button_isr(void *arg)
   if (xQueueSendFromISR(queue, &msg, &woken) != pdPASS) {
     button_dropped = button_dropped + 1;
   }
+  vTaskNotifyGiveFromISR(rearm_handle, &woken);
   // Якщо ISR розбудив задачу з вищим пріоритетом, перемкнутися одразу після виходу з ISR.
   portYIELD_FROM_ISR(woken);
 }
@@ -207,12 +213,29 @@ static void button_init(void)
     .mode         = GPIO_MODE_INPUT,
     .pull_up_en   = GPIO_PULLUP_ENABLE,
     .pull_down_en = GPIO_PULLDOWN_DISABLE,
-    .intr_type    = GPIO_INTR_ANYEDGE,
+    .intr_type    = GPIO_INTR_NEGEDGE,  // натискання = перехід 1 -> 0
   };
   ESP_ERROR_CHECK(gpio_config(&cfg));
-  press_filter_init(&button_filter, gpio_get_level(BUTTON_PIN) != 0);
   ESP_ERROR_CHECK(gpio_install_isr_service(0));
   ESP_ERROR_CHECK(gpio_isr_handler_add(BUTTON_PIN, button_isr, NULL));
+}
+
+// rearm: debounce кнопки. Опитує пін, поки кнопка не буде відпущена 30 мс поспіль, і вмикає
+// переривання знову. Брязкіт відпускання скидає відлік. На ESP32-S3 GPIO не запам'ятовує
+// фронт, поки переривання вимкнене (перевірено на платі в ДЗ 6.5), тому скидати нічого не треба.
+static void rearm_task(void *arg)
+{
+  (void)arg;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // без натискання задачі нічого робити
+
+    uint32_t stable_ms = 0;
+    while (stable_ms < RELEASE_STABLE_MS) {
+      vTaskDelay(pdMS_TO_TICKS(RELEASE_POLL_MS));
+      stable_ms = gpio_get_level(BUTTON_PIN) == RELEASED ? stable_ms + RELEASE_POLL_MS : 0;
+    }
+    gpio_intr_enable(BUTTON_PIN);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -245,15 +268,18 @@ static void consumer_task(void *arg)
 }
 
 // ---------------------------------------------------------------------------
-// Старт: черга -> датчики -> consumer -> продюсери -> переривання.
+// Старт: черга -> датчики -> consumer -> продюсери -> rearm -> переривання.
 // Кожен крок спирається на попередній: продюсер або ISR до створення черги відправив би в NULL.
 // ---------------------------------------------------------------------------
-static void start(TaskFunction_t fn, const char *name, void *arg, UBaseType_t prio, BaseType_t core)
+static TaskHandle_t start(TaskFunction_t fn, const char *name, void *arg, UBaseType_t prio,
+                          BaseType_t core)
 {
-  if (xTaskCreatePinnedToCore(fn, name, STACK, arg, prio, NULL, core) != pdPASS) {
+  TaskHandle_t handle = NULL;
+  if (xTaskCreatePinnedToCore(fn, name, STACK, arg, prio, &handle, core) != pdPASS) {
     ESP_LOGE(TAG, "no memory for task %s", name);
     abort();
   }
+  return handle;
 }
 
 void app_main(void)
@@ -273,6 +299,7 @@ void app_main(void)
           CORE_PRODUCER);
   }
 
+  rearm_handle = start(rearm_task, "rearm", NULL, PRIO_REARM, CORE_REARM);
   button_init();
 
   ESP_LOGI(TAG, "temp, pot on core %d -> queue of %d -> consumer on core %d, BOOT button via ISR",

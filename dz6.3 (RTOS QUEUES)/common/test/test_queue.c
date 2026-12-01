@@ -6,7 +6,6 @@
 #include <string.h>
 
 #include "consumer.h"
-#include "press_filter.h"
 
 static int checks;
 static int failures;
@@ -50,42 +49,6 @@ static void start(consumer_t *c)
 {
   line_count = 0;
   consumer_init(c, 0, capture, NULL);
-}
-
-// ---------------------------------------------------------------------------
-// Фільтр натискань
-// ---------------------------------------------------------------------------
-static void test_clean_press(void)
-{
-  press_filter_t f;
-  press_filter_init(&f, true);
-  CHECK(press_filter_edge(&f, false, 1000) == true);   // натиснули
-  CHECK(press_filter_edge(&f, true, 1200) == false);   // відпустили
-  CHECK(press_filter_edge(&f, false, 1500) == true);   // натиснули вдруге
-}
-
-static void test_press_bounce(void)
-{
-  // Брязкіт при натисканні: 4 фронти за 3 мс. Натискання - тільки перший фронт.
-  press_filter_t f;
-  press_filter_init(&f, true);
-  CHECK(press_filter_edge(&f, false, 1000) == true);
-  CHECK(press_filter_edge(&f, true, 1001) == false);
-  CHECK(press_filter_edge(&f, false, 1002) == false);
-  CHECK(press_filter_edge(&f, true, 1003) == false);
-  CHECK(press_filter_edge(&f, false, 1003) == false);
-}
-
-static void test_release_bounce(void)
-{
-  // Помилка, яку знайшов Wokwi: брязкіт при відпусканні знову опускає пін у 0, і ISR
-  // читає «натиснута». Фільтр дивиться на рівень до тиші, тому відпускання - не натискання.
-  press_filter_t f;
-  press_filter_init(&f, true);
-  CHECK(press_filter_edge(&f, false, 1000) == true);   // натиснули
-  CHECK(press_filter_edge(&f, false, 1300) == false);  // відпускання, ISR прочитав 0
-  CHECK(press_filter_edge(&f, true, 1301) == false);
-  CHECK(press_filter_edge(&f, false, 1700) == true);   // наступне справжнє натискання
 }
 
 // ---------------------------------------------------------------------------
@@ -182,9 +145,6 @@ int main(void)
     const char *name;
     void (*fn)(void);
   } tests[] = {
-    {"button: clean press", test_clean_press},
-    {"button: bounce on press", test_press_bounce},
-    {"button: bounce on release", test_release_bounce},
     {"consumer: values", test_values},
     {"consumer: lost messages", test_lost_messages},
     {"consumer: unknown source", test_unknown_source},

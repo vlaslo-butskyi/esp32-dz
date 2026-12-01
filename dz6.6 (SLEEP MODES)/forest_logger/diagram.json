@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "author": "Vlaslo Butskyi",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-s3-devkitc-1",
+      "id": "esp",
+      "top": -175.47,
+      "left": -2.08,
+      "rotate": 270,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn1",
+      "top": 32.5,
+      "left": 60.3,
+      "rotate": 270,
+      "attrs": { "color": "red", "xray": "1", "label": "TAMPER" }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "pot1",
+      "top": 40.5,
+      "left": -56.6,
+      "rotate": 180,
+      "attrs": { "value": "512" }
+    }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "btn1:1.r", "esp:5", "green", [ "v-9.8", "h-67.2" ] ],
+    [ "btn1:2.r", "esp:GND.1", "black", [ "v-9.8", "h48.2", "v-28.8" ] ],
+    [ "pot1:VCC", "esp:2", "red", [ "v-28.8", "h-76", "v-124.8", "h86.4" ] ],
+    [ "pot1:GND", "esp:GND.1", "black", [ "v-19.2", "h48", "v76.8", "h105.6" ] ],
+    [ "pot1:SIG", "esp:1", "purple", [ "v-38.4", "h-76.4", "v-105.6", "h67.2" ] ]
+  ],
+  "dependencies": {}
+}

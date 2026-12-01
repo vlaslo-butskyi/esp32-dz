@@ -1,0 +1,13 @@
+name: forest_logger
+version: 1
+author: Vlaslo Butskyi
+# Wokwi для ESP32-S3 не будить чип з deep sleep через EXT0, тому тут тільки фаза 1:
+# планові перевірки, розклад і журнал у RTC-пам'яті. Тривогу перевірено на платі.
+steps:
+  - wait-serial: 'перший старт'
+  - set-control: { part-id: pot1, control: position, value: 0.25 }
+  - wait-serial: 'планова перевірка #2'
+  - set-control: { part-id: pot1, control: position, value: 0.5 }
+  - wait-serial: 'планова перевірка #4'
+  - set-control: { part-id: pot1, control: position, value: 1 }
+  - wait-serial: 'планова перевірка #6'

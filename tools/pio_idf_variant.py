@@ -36,6 +36,18 @@ if not os.path.isfile(defaults):
     print("error: немає %s" % defaults)
     env.Exit(1)
 
+# Необов'язковий другий файл поверх sdkconfig.defaults варіанту (з ДЗ 6.6): той самий
+# код, інші налаштування. Напр. окремий env для Wokwi:
+#   custom_sdkconfig_extra = dz6.6 (SLEEP MODES)/forest_logger/sdkconfig.wokwi
+# ESP-IDF читає SDKCONFIG_DEFAULTS як список CMake: файли через ";", пізніший перекриває.
+extra = env.GetProjectOption("custom_sdkconfig_extra", "").strip()
+if extra:
+    extra = os.path.join(project_dir, extra)
+    if not os.path.isfile(extra):
+        print("error: немає %s" % extra)
+        env.Exit(1)
+    defaults = defaults + ";" + extra
+
 os.environ["DZ_VARIANT"] = variant
 os.environ["SDKCONFIG_DEFAULTS"] = defaults
 

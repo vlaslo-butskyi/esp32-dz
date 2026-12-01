@@ -1,0 +1,33 @@
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0x1 (POWERON),boot:0x8 (SPI_FAST_FLASH_BOOT)
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fce3808,len:0x370
+load:0x403c9700,len:0x900
+load:0x403cc700,len:0x2364
+entry 0x403c98ac
+I (21) logger: перший старт: перевірка раз на 10000 мс, тривога GPIO 5, АЦП GPIO 1
+I (41) logger: deep sleep 9986 мс, далі перевірка #1
+W (2560) gpio: conflict found for GPIO[2]
+I (2560) logger: планова перевірка #1: 960 мВ, RTC 10056 мс
+W (2560) gpio: conflict found for GPIO[2]
+I (2590) logger: deep sleep 9930 мс, далі перевірка #2
+W (5094) gpio: conflict found for GPIO[2]
+I (5094) logger: планова перевірка #2: 960 мВ, RTC 20055 мс
+W (5104) gpio: conflict found for GPIO[2]
+I (5124) logger: deep sleep 9931 мс, далі перевірка #3
+W (7629) gpio: conflict found for GPIO[2]
+I (7629) logger: планова перевірка #3: 1895 мВ, RTC 30055 мс
+W (7639) gpio: conflict found for GPIO[2]
+I (7659) logger: deep sleep 9931 мс, далі перевірка #4
+W (10163) gpio: conflict found for GPIO[2]
+I (10163) logger: планова перевірка #4: 1895 мВ, RTC 40055 мс
+W (10173) gpio: conflict found for GPIO[2]
+I (10193) logger: deep sleep 9931 мс, далі перевірка #5
+W (12698) gpio: conflict found for GPIO[2]
+I (12698) logger: планова перевірка #5: 5090 мВ, RTC 50055 мс
+W (12708) gpio: conflict found for GPIO[2]
+I (12728) logger: deep sleep 9931 мс, далі перевірка #6
+W (15234) gpio: conflict found for GPIO[2]
+I (15234) logger: планова перевірка #6

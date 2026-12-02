@@ -48,6 +48,10 @@ if extra:
         env.Exit(1)
     defaults = defaults + ";" + extra
 
+# Необов'язкові суворіші попередження тільки для коду ДЗ (з ДЗ 6.7). build_flags тут не
+# годиться: PlatformIO передає його всім компонентам ESP-IDF, і -Wshadow ламає їхню збірку.
+#   custom_dz_warnings = -Wextra -Wshadow
+os.environ["DZ_WARNINGS"] = env.GetProjectOption("custom_dz_warnings", "").strip()
 os.environ["DZ_VARIANT"] = variant
 os.environ["SDKCONFIG_DEFAULTS"] = defaults
 

@@ -57,3 +57,10 @@ if(EXISTS "${common_dir}")
 endif()
 
 idf_component_register(SRCS "${variant_main}" ${common_srcs} INCLUDE_DIRS ${common_inc})
+
+# Суворіші попередження тільки для файлів ДЗ (custom_dz_warnings у platformio.ini, з ДЗ 6.7).
+# Нативна збірка задає ті самі прапори в main/CMakeLists.txt варіанту.
+if(NOT "$ENV{DZ_WARNINGS}" STREQUAL "")
+    separate_arguments(dz_warnings UNIX_COMMAND "$ENV{DZ_WARNINGS}")
+    target_compile_options(${COMPONENT_LIB} PRIVATE ${dz_warnings})
+endif()

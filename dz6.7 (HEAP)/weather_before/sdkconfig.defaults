@@ -1,0 +1,4 @@
+CONFIG_IDF_TARGET="esp32s3"
+# Тік 10 мс - за замовчуванням ESP-IDF, як у вихідному коді: vTaskDelay(10) = 100 мс.
+# Flash на платі ESP32-S3-N16R8 - 16 МБ.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y

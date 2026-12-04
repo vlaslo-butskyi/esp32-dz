@@ -67,9 +67,10 @@ static void sensor_task(void *)
   for (;;) {
     vTaskDelayUntil(&last_wake, period);
 
-    // Після паузи пропускаємо моменти, які минули, інакше вони вийдуть усі разом.
-    TickType_t late = xTaskGetTickCount() - last_wake;
-    last_wake += late - late % period;
+    // Момент минув під час паузи: замір був би не за розкладом, пропускаємо.
+    if (xTaskGetTickCount() - last_wake >= period) {
+      continue;
+    }
 
     log_line("[Sensor] Data read...");
   }

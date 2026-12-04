@@ -8,7 +8,7 @@ load:0x403c8700,len:0xde4
 load:0x403cb700,len:0x2f58
 entry 0x403c88fc
 I (24) boot: ESP-IDF 6.1.0 2nd stage bootloader
-I (25) boot: compile time Nov 21 2026 15:19:29
+I (25) boot: compile time Dec  3 2026 16:11:08
 I (25) boot: Multicore bootloader
 I (25) boot: chip revision: v0.2
 I (28) boot: efuse block revision: v1.4
@@ -25,9 +25,9 @@ I (76) boot: End of partition table
 I (79) esp_image: segment 0: paddr=00010020 vaddr=3c020020 size=098b8h ( 39096) map
 I (93) esp_image: segment 1: paddr=000198e0 vaddr=3fc90200 size=0319ch ( 12700) load
 I (96) esp_image: segment 2: paddr=0001ca84 vaddr=40374000 size=03594h ( 13716) load
-I (104) esp_image: segment 3: paddr=00020020 vaddr=42000020 size=11260h ( 70240) map
-I (121) esp_image: segment 4: paddr=00031288 vaddr=40377594 size=08b78h ( 35704) load
-I (130) esp_image: segment 5: paddr=00039e08 vaddr=50000000 size=00024h (    36) load
+I (104) esp_image: segment 3: paddr=00020020 vaddr=42000020 size=11250h ( 70224) map
+I (121) esp_image: segment 4: paddr=00031278 vaddr=40377594 size=08b78h ( 35704) load
+I (130) esp_image: segment 5: paddr=00039df8 vaddr=50000000 size=00024h (    36) load
 I (135) boot: Loaded app from partition at offset 0x10000
 I (136) boot: Disabling RNG early entropy source...
 I (148) cpu_start: Multicore app
@@ -36,9 +36,9 @@ I (157) cpu_start: Pro cpu start user code
 I (157) cpu_start: cpu freq: 160000000 Hz
 I (159) app_init: Application information:
 I (162) app_init: Project name:     dz-espidf
-I (166) app_init: App version:      d97c34a-dirty
-I (171) app_init: Compile time:     Nov 21 2026 15:19:16
-I (176) app_init: ELF file SHA256:  afcbc95b4...
+I (166) app_init: App version:      dc5d5dc-dirty
+I (171) app_init: Compile time:     Dec  3 2026 16:10:47
+I (176) app_init: ELF file SHA256:  af1e33d20...
 I (180) app_init: ESP-IDF:          6.1.0
 I (184) efuse_init: Min chip rev:     v0.0
 I (188) efuse_init: Max chip rev:     v0.99 
@@ -130,3 +130,7 @@ I (274) main_task: Returned from app_main()
   34519  [Sensor] Data read...
   35019  [Sensor] Data read...
   35519  [Sensor] Data read...
+  36019  [Sensor] Data read...
+  36019  [Worker] Processing event...
+  36519  [Sensor] Data read...
+  37019  [Sensor] Data read...

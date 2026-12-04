@@ -34,23 +34,48 @@
 
 Структура `Blinker` замінює клас `LED` з ДЗ 2.3. Вона зберігає ім'я задачі, пін та інтервал. Масив `LEDS` містить три такі структури.
 
-`app_main()` тричі викликає `xTaskCreatePinnedToCore` з однією функцією `blink_task`. Кожна задача отримує свій елемент `LEDS` як параметр:
+Спочатку `leds_init()` налаштовує всі три піни одним викликом `gpio_config()`. Структура `gpio_config_t` задає кожне поле явно:
+
+| Поле | Значення |
+|---|---|
+| `mode` | `GPIO_MODE_OUTPUT` |
+| `pull_up_en` | `GPIO_PULLUP_DISABLE` |
+| `pull_down_en` | `GPIO_PULLDOWN_DISABLE` |
+| `intr_type` | `GPIO_INTR_DISABLE` |
+
+Функція `gpio_reset_pin()` тут не підходить. Вона вмикає підтяжку до живлення, і після `gpio_set_direction()` підтяжка залишається.
+
+Задачі не налаштовують піни. Регістри GPIO спільні для всіх пінів, тому налаштування виконує `app_main()` один раз до створення задач.
+
+Потім `app_main()` тричі викликає `xTaskCreatePinnedToCore` з однією функцією `blink_task`. Кожна задача отримує свій елемент `LEDS` як параметр:
 
 ```cpp
 for (const Blinker &led : LEDS) {
-  xTaskCreatePinnedToCore(
-    blink_task,
-    led.name,
-    Config::LED_STACK,
-    (void *)&led,
-    Config::LED_PRIORITY,
-    nullptr,
-    Config::LED_CORE
-  );
+  if (xTaskCreatePinnedToCore(
+        blink_task,
+        led.name,
+        Config::LED_STACK,
+        (void *)&led,
+        Config::LED_PRIORITY,
+        nullptr,
+        Config::LED_CORE
+      ) != pdPASS) {
+    ESP_LOGE(TAG, "no memory for task %s", led.name);
+    abort();
+  }
 }
 ```
 
-`blink_task` налаштовує пін як вихід. Потім задача виконує нескінченний цикл:
+Якщо для стеку задачі не вистачає пам'яті, `xTaskCreatePinnedToCore` повертає `errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY`. Тоді прошивка пише назву задачі в лог і викликає `abort()`. Рядок `3 blink tasks started` з'являється тільки після того, як усі три задачі створено.
+
+Перевірка в Wokwi зі стеком 400000 байт показала:
+
+```
+E (101) tasks: no memory for task red
+abort() was called at PC 0x42001514 on core 0
+```
+
+Кожна задача виконує нескінченний цикл:
 
 ```cpp
 TickType_t last_wake = xTaskGetTickCount();
@@ -82,9 +107,9 @@ for (;;) {
 Монітор порту (115200 бод) після перезапуску плати показав:
 
 ```
-I (273) main_task: Calling app_main()
-I (274) tasks: 3 blink tasks started on core 1
-I (274) main_task: Returned from app_main()
+I (274) main_task: Calling app_main()
+I (275) tasks: 3 blink tasks started on core 1
+I (275) main_task: Returned from app_main()
 ```
 
 `app_main()` створила задачі й завершилась. Задачі працюють далі без неї. Повний лог: [`serial.log`](serial.log).

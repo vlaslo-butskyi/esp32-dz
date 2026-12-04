@@ -35,7 +35,7 @@
 | створення задач | `xTaskCreatePinnedToCore` | `xTaskCreate`, бо ядро одне |
 | розмір стеку | 2048 байт | 128 слів, тобто 512 байт |
 | запуск планувальника | ESP-IDF до виклику `app_main()` | `main()` викликає `vTaskStartScheduler()` |
-| налаштування пінів | кожна задача налаштовує свій пін | `main()` налаштовує всі три піни до старту планувальника |
+| налаштування пінів | `app_main()`: `gpio_config()` до створення задач | `main()`: `HAL_GPIO_Init()` до старту планувальника |
 | FreeRTOS | частина ESP-IDF | ядро 10.3.1 з пакета `framework-stm32cubef4` |
 | налаштування FreeRTOS | `sdkconfig.defaults` | [`FreeRTOSConfig.h`](FreeRTOSConfig.h) |
 

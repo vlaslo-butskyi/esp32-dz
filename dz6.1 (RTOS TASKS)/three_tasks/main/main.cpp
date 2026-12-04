@@ -1,3 +1,5 @@
+#include <stdlib.h>
+
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -46,11 +48,7 @@ static const Blinker LEDS[] = {
 static void blink_task(void *arg)
 {
   const Blinker &led = *static_cast<const Blinker *>(arg);
-
-  gpio_reset_pin(led.pin);
-  gpio_set_direction(led.pin, GPIO_MODE_OUTPUT);
   bool level = false;
-  gpio_set_level(led.pin, level);
 
   TickType_t last_wake = xTaskGetTickCount();
   for (;;) {
@@ -61,18 +59,46 @@ static void blink_task(void *arg)
   }
 }
 
+// Усі три піни налаштовує один виклик до створення задач. Кожне поле задане
+// явно: gpio_reset_pin() лишив би ввімкнену підтяжку до живлення.
+static void leds_init(void)
+{
+  uint64_t mask = 0;
+  for (const Blinker &led : LEDS) {
+    mask |= 1ULL << led.pin;
+  }
+
+  gpio_config_t leds = {
+    .pin_bit_mask = mask,
+    .mode         = GPIO_MODE_OUTPUT,
+    .pull_up_en   = GPIO_PULLUP_DISABLE,
+    .pull_down_en = GPIO_PULLDOWN_DISABLE,
+    .intr_type    = GPIO_INTR_DISABLE,
+  };
+  ESP_ERROR_CHECK(gpio_config(&leds));
+
+  for (const Blinker &led : LEDS) {
+    ESP_ERROR_CHECK(gpio_set_level(led.pin, 0));
+  }
+}
+
 extern "C" void app_main(void)
 {
+  leds_init();
+
   for (const Blinker &led : LEDS) {
-    xTaskCreatePinnedToCore(
-      blink_task,
-      led.name, 
-      Config::LED_STACK,
-      (void *)&led,
-      Config::LED_PRIORITY,
-      nullptr,
-      Config::LED_CORE
-    );
+    if (xTaskCreatePinnedToCore(
+          blink_task,
+          led.name,
+          Config::LED_STACK,
+          (void *)&led,
+          Config::LED_PRIORITY,
+          nullptr,
+          Config::LED_CORE
+        ) != pdPASS) {
+      ESP_LOGE(TAG, "no memory for task %s", led.name);
+      abort();
+    }
   }
 
   ESP_LOGI(TAG, "3 blink tasks started on core %d", int(Config::LED_CORE));

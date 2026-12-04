@@ -46,8 +46,8 @@
 // GPIO 15 і 16 не підходять: це пади кварцу 32 кГц (X32P/X32N). Плата показала: після
 // пробудження EXT0 від GPIO 16 сусідній GPIO 17 (TX до бази) лежить у 0, і HELLO не доходить.
 #define TAMPER_PIN      GPIO_NUM_5
-#define TAMPER_ACTIVE   0  // рівень, який будить чип
-#define TAMPER_RELEASED 1  // підтяжка до 3V3
+#define TAMPER_ACTIVE   ((int)0)  // рівень, який будить чип; тип - як у gpio_get_level()
+#define TAMPER_RELEASED ((int)1)  // підтяжка до 3V3
 
 // Аналоговий датчик: потенціометр 10 кОм. Повзунок на GPIO 1 = ADC1_CH0.
 // Верхній вивід - на GPIO 2, а не на 3V3: живлення тільки на час виміру.
@@ -56,7 +56,7 @@
 #define POT_UNIT      ADC_UNIT_1
 #define POT_CHANNEL   ADC_CHANNEL_0
 #define POT_ATTEN     ADC_ATTEN_DB_12  // діапазон до ~3,1 В
-#define POT_SAMPLES   16
+#define POT_SAMPLES   UINT32_C(16)
 #define POT_SETTLE_US UINT32_C(100)  // напруга на повзунку встановлюється після ввімкнення
 
 #define CHECK_PERIOD_MS UINT32_C(10000)
@@ -71,23 +71,24 @@
 #define BASE_WAKE_CAUSE ESP_SLEEP_WAKEUP_UART1
 #define BASE_TX_PIN     GPIO_NUM_17  // -> PA10 (USART1_RX) STM32
 #define BASE_RX_PIN     GPIO_NUM_18  // <- PA9 (USART1_TX) STM32
-#define BASE_BAUD       115200
-#define BASE_RX_BUF     256
-#define BASE_WAKE_EDGES 3                // мінімальний поріг пробудження UART
+#define BASE_BAUD       ((int)115200)    // тип поля uart_config_t.baud_rate
+#define BASE_RX_BUF     ((int)256)       // тип параметра uart_driver_install()
+#define BASE_WAKE_EDGES ((uint16_t)3)    // мінімальний поріг пробудження UART
 #define BASE_LINE_MS    UINT32_C(100)    // після пробудження: скільки чекати рядки від бази
 #define ACK_TIMEOUT_MS  UINT32_C(1000)   // база рахує суму і відповідає ACK
 
 // Пробудження EXT0 - за рівнем. Якщо заснути з натиснутою кнопкою, чип одразу прокинеться
-// знову. Тому перед сном кнопка має бути відпущена 30 мс поспіль.
+// знову. Тому перед сном кнопка має бути відпущена 30 мс поспіль. Ті самі 30 мс - брязкіт
+// після пробудження від кнопки в light sleep.
 #define RELEASE_POLL_MS    UINT32_C(10)
 #define RELEASE_STABLE_MS  UINT32_C(30)
 #define RELEASE_TIMEOUT_MS UINT32_C(3000)  // залипла кнопка не забирає сон назавжди
 
-#define LINK_STACK_BYTES 6144  // у стеку знімок журналу, 728 байт
+#define LINK_STACK_BYTES UINT32_C(6144)  // у стеку знімок журналу, 728 байт
 #define LINK_PRIO        ((UBaseType_t)5)
 // Ядро 0, як app_main: задача, яка викликає light sleep, і переривання UART1 на одному ядрі.
 #define LINK_CORE        ((BaseType_t)0)
-#define VALUES_PER_LINE  10
+#define VALUES_PER_LINE  ((uint16_t)10)  // тип індексу журналу
 
 // 360 відліків по ~6 байт на 115200 бод - ~0,2 с. Разом з вікном і ACK менше за тайм-аут.
 _Static_assert(LINK_TIMEOUT_MS > LINK_WAIT_MS + ACK_TIMEOUT_MS + 1000,
@@ -102,8 +103,13 @@ static const char *TAG = "logger";
 // ---------------------------------------------------------------------------
 RTC_DATA_ATTR static logbook_t s_log;
 RTC_DATA_ATTR static uint32_t  s_next_check_ms;  // час наступної планової перевірки
+// Кнопку тримають, і тривогу за це натискання вже оброблено. Скидається, коли кнопку
+// відпустили. У RTC-пам'яті: затиснута кнопка не дає нову тривогу на кожному пробудженні.
+RTC_DATA_ATTR static bool s_tamper_held;
 
 // Звичайна RAM: живе тільки до наступного deep sleep.
+// Кнопку натиснули під час передачі. Після передачі буде ще одна тривога.
+static bool         s_tamper_again;
 static TaskHandle_t main_task;
 static StaticTask_t link_tcb;
 static StackType_t  link_stack[LINK_STACK_BYTES];
@@ -141,18 +147,66 @@ static void tamper_init(void)
   ESP_ERROR_CHECK(gpio_config(&cfg));
 }
 
-// false - кнопку тримають довше за RELEASE_TIMEOUT_MS. Брязкіт скидає відлік.
-static bool wait_tamper_released(void)
+static bool tamper_active(void)
 {
+  return gpio_get_level(TAMPER_PIN) == TAMPER_ACTIVE;
+}
+
+// Стан кнопки перед deep sleep.
+typedef enum {
+  TAMPER_IDLE,   // відпущена 30 мс поспіль: EXT0 розбудить на наступне натискання
+  TAMPER_STUCK,  // затиснута довше за RELEASE_TIMEOUT_MS: цей сон будить тільки таймер
+  TAMPER_NEW,    // нова тривога, поки чип не спав: обробити до сну
+} tamper_state_t;
+
+// EXT0 бачить натискання тільки в deep sleep. Натискання під час перевірки або передачі
+// без цієї функції загубилося б: чип дочекався б відпускання і заснув.
+static tamper_state_t tamper_before_sleep(void)
+{
+  if (s_tamper_again) {
+    return TAMPER_NEW;
+  }
   uint32_t stable_ms = 0;
   for (uint32_t waited_ms = 0; waited_ms < RELEASE_TIMEOUT_MS; waited_ms += RELEASE_POLL_MS) {
-    stable_ms = gpio_get_level(TAMPER_PIN) == TAMPER_RELEASED ? stable_ms + RELEASE_POLL_MS : 0;
-    if (stable_ms >= RELEASE_STABLE_MS) {
-      return true;
+    if (tamper_active()) {
+      if (!s_tamper_held) {
+        return TAMPER_NEW;
+      }
+      stable_ms = 0;  // ще тримають або брязкіт відпускання
+    } else {
+      stable_ms += RELEASE_POLL_MS;
+      if (stable_ms >= RELEASE_STABLE_MS) {
+        s_tamper_held = false;
+        return TAMPER_IDLE;
+      }
     }
     vTaskDelay(pdMS_TO_TICKS(RELEASE_POLL_MS));
   }
-  return false;
+  return TAMPER_STUCK;
+}
+
+// Кнопка як джерело пробудження з light sleep. Рівень, як у EXT0, тут не підходить:
+// затиснута кнопка будила б чип без кінця. Тому чип чекає протилежний рівень:
+// відпущена кнопка будить натисканням, затиснута - відпусканням.
+static void tamper_watch_arm(void)
+{
+  bool active = tamper_active();
+  if (!active) {
+    s_tamper_held = false;  // відпускання побачили: наступне натискання - нова тривога
+  }
+  ESP_ERROR_CHECK(gpio_wakeup_enable(TAMPER_PIN, active ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL));
+  ESP_ERROR_CHECK(esp_sleep_enable_gpio_wakeup());
+}
+
+// Після пробудження від кнопки: брязкіт минає, потім рівень.
+static void tamper_watch_wake(void)
+{
+  vTaskDelay(pdMS_TO_TICKS(RELEASE_STABLE_MS));
+  if (tamper_active() && !s_tamper_held) {
+    s_tamper_held  = true;
+    s_tamper_again = true;
+    ESP_LOGW(TAG, "кнопку тривоги натиснули під час передачі: після неї буде ще одна тривога");
+  }
 }
 
 // Живлення потенціометра. Вимкнений рівень 0 тримає gpio_hold_en(): для RTC GPIO
@@ -197,15 +251,15 @@ static bool pot_read_mv(int *mv)
 
   pot_power(true);
   esp_rom_delay_us(POT_SETTLE_US);
-  bool ok  = true;
-  int  sum = 0;
-  for (int i = 0; ok && i < POT_SAMPLES; i++) {
+  bool     ok  = true;
+  uint32_t sum = 0;
+  for (uint32_t i = 0; ok && i < POT_SAMPLES; i++) {
     int raw = 0;
     ok = adc_oneshot_read(adc, POT_CHANNEL, &raw) == ESP_OK;
-    sum += raw;
+    sum += (uint32_t)raw;  // 0..4095, 16 відліків вміщуються
   }
   pot_power(false);
-  return ok && adc_cali_raw_to_voltage(cali, sum / POT_SAMPLES, mv) == ESP_OK;
+  return ok && adc_cali_raw_to_voltage(cali, (int)(sum / POT_SAMPLES), mv) == ESP_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -288,7 +342,8 @@ static bool base_read_line(char *line, size_t size, uint32_t timeout_ms)
 
 // «Очікує відповідь рівно 4 с». Задача спить у light sleep до дедлайну. Відповідь бази
 // будить чип через UART1: задача читає рядки і засинає знову до того самого дедлайну.
-// Кнопка тривоги вікно не обриває: її в джерелах пробудження немає.
+// Кнопка тривоги теж будить чип, але вікно не обриває: нове натискання задача запам'ятовує,
+// а app_main() обробить його після передачі.
 // Повертає, через скільки мс від початку вікна прийшов LISTEN, або -1.
 static int32_t wait_for_base(int64_t start_us, uint32_t window_ms, uint32_t *uart_wakes)
 {
@@ -301,6 +356,7 @@ static int32_t wait_for_base(int64_t start_us, uint32_t window_ms, uint32_t *uar
     if (listen_ms < 0) {
       ESP_ERROR_CHECK(esp_sleep_enable_uart_wakeup(BASE_UART));
     }
+    tamper_watch_arm();
     console_flush();
     if (esp_light_sleep_start() != ESP_OK) {
       // Сон відхилено, напр. залишок вікна закороткий. Задача чекає в стані Blocked.
@@ -309,7 +365,11 @@ static int32_t wait_for_base(int64_t start_us, uint32_t window_ms, uint32_t *uar
       continue;
     }
     // Сюди виконання повертається після light sleep: та сама задача, той самий стек.
-    if (esp_sleep_get_wakeup_causes() & BIT(BASE_WAKE_CAUSE)) {
+    uint32_t causes = esp_sleep_get_wakeup_causes();
+    if (causes & BIT(ESP_SLEEP_WAKEUP_GPIO)) {
+      tamper_watch_wake();
+    }
+    if (causes & BIT(BASE_WAKE_CAUSE)) {
       (*uart_wakes)++;
       char line[16];
       while (base_read_line(line, sizeof line, BASE_LINE_MS)) {
@@ -319,6 +379,7 @@ static int32_t wait_for_base(int64_t start_us, uint32_t window_ms, uint32_t *uar
       }
     }
   }
+  ESP_ERROR_CHECK(gpio_wakeup_disable(TAMPER_PIN));
   return listen_ms;
 }
 
@@ -381,7 +442,6 @@ static void link_task(void *arg)
   // Знімок журналу - локальна змінна, на стеку цієї задачі.
   logbook_t snapshot = s_log;
   ESP_LOGI("link", "Встановлення з'єднання...");
-  base_uart_init();
   base_send(PROTO_HELLO);
   // uart_write_bytes() повертається, коли HELLO уже у FIFO, а не в лінії. Light sleep ставить
   // UART на паузу, тому без очікування HELLO вийшов би тільки після кінця вікна.
@@ -420,12 +480,25 @@ static void link_task(void *arg)
 // ---------------------------------------------------------------------------
 static void tamper_event(void)
 {
+  s_tamper_held  = true;
+  s_tamper_again = false;
   ESP_LOGW(TAG, "Увага, тригер! До цього моменту система пройшла %" PRIu32 " планових перевірок",
            s_log.checks);
 
+  // UART до бази потрібен тільки для тривоги, планова перевірка його не вмикає. Друга тривога
+  // в тому самому пробудженні бере вже встановлений драйвер: повторний uart_driver_install()
+  // повертає помилку, і плата показала перезапуск від ESP_ERROR_CHECK.
+  if (!uart_is_driver_installed(BASE_UART)) {
+    base_uart_init();
+  }
+
   main_task = xTaskGetCurrentTaskHandle();
-  xTaskCreateStaticPinnedToCore(link_task, "link", LINK_STACK_BYTES, NULL, LINK_PRIO, link_stack,
-                                &link_tcb, LINK_CORE);
+  // Зі статичними буферами функція не повертає NULL. Перевірка - на випадок майбутніх змін.
+  if (xTaskCreateStaticPinnedToCore(link_task, "link", LINK_STACK_BYTES, NULL, LINK_PRIO,
+                                    link_stack, &link_tcb, LINK_CORE) == NULL) {
+    ESP_LOGE(TAG, "задача link не створена, журнал не очищено");
+    return;
+  }
 
   // app_main у стані Blocked, поки link чекає і передає. Процесор вільний.
   if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(LINK_TIMEOUT_MS)) == 0) {
@@ -436,13 +509,13 @@ static void tamper_event(void)
 // ---------------------------------------------------------------------------
 // Сон до наступної події
 // ---------------------------------------------------------------------------
-static void deep_sleep(void)
+// tamper_armed - кнопка відпущена, EXT0 можна вмикати.
+static void deep_sleep(bool tamper_armed)
 {
   pot_power(false);  // і після першого старту, коли АЦП ще не вмикався
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
 
-  bool armed = wait_tamper_released();
-  if (armed) {
+  if (tamper_armed) {
     ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(TAMPER_PIN, TAMPER_ACTIVE));
     // Підтяжка цифрового GPIO в deep sleep вимкнена разом з цифровим доменом.
     // Рівень 1 тримає підтяжка RTC.
@@ -501,5 +574,11 @@ void app_main(void)
     ESP_LOGE(TAG, "неочікувана причина пробудження, маска 0x%08" PRIx32, causes);
   }
 
-  deep_sleep();
+  // Тривога, поки чип не спав: під час планової перевірки або під час передачі.
+  tamper_state_t tamper;
+  while ((tamper = tamper_before_sleep()) == TAMPER_NEW) {
+    ESP_LOGW(TAG, "тривога, поки чип не спав");
+    tamper_event();
+  }
+  deep_sleep(tamper == TAMPER_IDLE);
 }

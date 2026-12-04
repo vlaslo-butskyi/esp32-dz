@@ -21,11 +21,12 @@
 #define LINK_TX_PIN GPIO_PIN_9   // USART1_TX, AF7 -> GPIO 18 ESP32-S3
 #define LINK_RX_PIN GPIO_PIN_10  // USART1_RX, AF7 <- GPIO 17 ESP32-S3
 #define LED_PIN     GPIO_PIN_13  // світлодіод плати, горить від 0
-#define LINK_BAUD   115200
+#define LINK_BAUD     UINT32_C(115200)
+#define LINK_IRQ_PRIO UINT32_C(5)
 
 #define BASE_REPLY_MS UINT32_C(1000)  // пауза перед LISTEN: логер за цей час засинає
-#define RX_RING_SIZE  512u            // байти від ISR до головного циклу
-#define LINE_SIZE     40u
+#define RX_RING_SIZE  UINT32_C(512)   // байти від ISR до головного циклу
+#define LINE_SIZE     UINT32_C(40)
 
 static GPIO_TypeDef *const LINK_PORT = GPIOA;
 static GPIO_TypeDef *const LED_PORT  = GPIOC;
@@ -37,6 +38,9 @@ static UART_HandleTypeDef huart1;
 static volatile uint8_t  rx_ring[RX_RING_SIZE];
 static volatile uint32_t rx_head;
 static volatile uint32_t rx_tail;
+// Скільки разів байти губилися: буфер повний або переповнення USART (ORE). Лог бази немає,
+// USART1 зайнятий логером. Лічильник читає ST-LINK, коли база дала NAK.
+static volatile uint32_t rx_lost;
 
 static void SystemClock_Config(void);
 static void gpio_init(void);
@@ -134,11 +138,16 @@ void USART1_IRQHandler(void)
 {
   uint32_t sr = USART1->SR;
   uint8_t  c  = (uint8_t)USART1->DR;  // читання SR, потім DR скидає RXNE і ORE
+  if (sr & USART_SR_ORE) {
+    rx_lost++;  // байт прийшов, поки попередній ще лежав у DR
+  }
   if (sr & USART_SR_RXNE) {
     uint32_t next = (rx_head + 1) % RX_RING_SIZE;
     if (next != rx_tail) {
       rx_ring[rx_head] = c;
       rx_head          = next;
+    } else {
+      rx_lost++;
     }
   }
 }
@@ -208,7 +217,7 @@ static void uart_init(void)
 
   // Прийом через власний USART1_IRQHandler, без HAL_UART_Receive_IT.
   __HAL_UART_ENABLE_IT(&huart1, UART_IT_RXNE);
-  HAL_NVIC_SetPriority(USART1_IRQn, 5, 0);
+  HAL_NVIC_SetPriority(USART1_IRQn, LINK_IRQ_PRIO, 0);
   HAL_NVIC_EnableIRQ(USART1_IRQn);
 }
 

@@ -10,7 +10,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { LOG_CAPACITY = 360 };  // година відліків з періодом 10 с
+#define LOG_CAPACITY UINT16_C(360)  // година відліків з періодом 10 с; тип - як у індексів
 
 #define LOG_ADC_ERROR UINT16_MAX  // відлік, який АЦП не зміг виміряти
 
